@@ -1,4 +1,4 @@
-name: CVC5 Verification Pipeline (NetBSD riscv64 Native)
+name: CVC5 Verification Pipeline (NetBSD)
 
 on:
   push:
@@ -8,20 +8,17 @@ on:
 jobs:
   verify-spark:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Provision and Run SPARK Verification on NetBSD/riscv64
-        uses: vmactions/netbsd-vm@v1
+      - name: Provision and Run SPARK Verification on NetBSD
+        uses: vmactions/netbsd-vm@v1.5.3
         with:
           release: "11.0"
-          # NOTE: Currently riscv64 lacks GNAT bootstrap and binary packages for
-          # gcc14-gnat / spark2014-14 / alire. Use arch: x86_64 if you want a
-          # working NetBSD run today.
-          arch: riscv64
+          arch: x86_64
           # NetBSD defaults to csh; enable POSIX /bin/sh for prepare and run blocks
           usesh: true
           sync: rsync
@@ -32,54 +29,132 @@ jobs:
             set -eu
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
             NETBSD_REL="$(uname -r | cut -d_ -f1 | cut -d. -f1-2)"
-            export PKG_PATH="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}/All"
+            PKG_REPO="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}/All"
 
-            # Use pkg_add / pkgin on NetBSD instead of apt-get
-            /usr/sbin/pkg_add pkgin || true
-            if command -v pkgin >/dev/null 2>&1; then
-              pkgin -y update
-              # Install SPARK/Ada toolchain and provers via pkgsrc instead of Linux Alire binaries
-              pkgin -y install git curl unzip gmake gcc14-gnat gprbuild alire spark2014-14 why3 cvc5 || true
+            # Pass PKG_PATH only to pkg_add so pkgsrc source builds never fail on it
+            if ! command -v pkgin >/dev/null 2>&1; then
+              PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add pkgin || true
             fi
 
-            # Fall back to building from pkgsrc source if binary packages are unavailable
-            if ! command -v gnatprove >/dev/null 2>&1 || ! command -v cvc5 >/dev/null 2>&1; then
+            if command -v pkgin >/dev/null 2>&1; then
+              pkgin -y update
+            fi
+
+            # Install packages individually so one missing binary does not abort the rest
+            for pkg in git curl unzip gmake gcc14-gnat gprbuild alire spark2014-14 cvc5 why3; do
+              if command -v pkgin >/dev/null 2>&1; then
+                pkgin -y install "$pkg" || true
+              else
+                PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add "$pkg" || true
+              fi
+            done
+
+            # Fallback to gcc15-gnat if gcc14-gnat binary was absent
+            if ! pkg_info -qe gcc14-gnat 2>/dev/null && ! pkg_info -qe gcc15-gnat 2>/dev/null; then
+              if command -v pkgin >/dev/null 2>&1; then
+                pkgin -y install gcc15-gnat || true
+              else
+                PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add gcc15-gnat || true
+              fi
+            fi
+
+            # Resolve toolchain bin directories dynamically
+            for p in gcc14-gnat gcc15-gnat gprbuild alire spark2014-14 cvc5 why3; do
+              if pkg_info -qe "$p" 2>/dev/null; then
+                for bin in $(pkg_info -qL "$p" 2>/dev/null | grep -E '/bin/(gnat|gnatmake|gcc|gprbuild|alr|gnatprove|cvc5|why3)$' || true); do
+                  d="$(dirname "$bin")"
+                  case ":${PATH}:" in
+                    *":${d}:"*) ;;
+                    *) PATH="${d}:${PATH}" ;;
+                  esac
+                done
+              fi
+            done
+            export PATH
+
+            # Source-build fallback only for missing core packages
+            unset PKG_PATH
+            ensure_pkgsrc() {
               if [ ! -d /usr/pkgsrc/mk ]; then
                 ftp -o /tmp/pkgsrc.tar.gz https://cdn.NetBSD.org/pub/pkgsrc/stable/pkgsrc.tar.gz
                 tar -xzf /tmp/pkgsrc.tar.gz -C /usr
                 rm -f /tmp/pkgsrc.tar.gz
               fi
-              for pkg in lang/gcc14-gnat devel/gprbuild devel/alire devel/why3 math/cvc5 lang/spark2014-14; do
-                (
-                  cd "/usr/pkgsrc/${pkg}"
-                  make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean
-                )
-              done
+            }
+
+            if ! command -v gnatmake >/dev/null 2>&1; then
+              ensure_pkgsrc
+              (cd /usr/pkgsrc/lang/gcc14-gnat && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+            fi
+            if ! command -v gprbuild >/dev/null 2>&1; then
+              ensure_pkgsrc
+              (cd /usr/pkgsrc/devel/gprbuild && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+            fi
+            if ! command -v alr >/dev/null 2>&1; then
+              ensure_pkgsrc
+              (cd /usr/pkgsrc/devel/alire && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean) || true
+            fi
+            if ! command -v cvc5 >/dev/null 2>&1; then
+              ensure_pkgsrc
+              (cd /usr/pkgsrc/math/cvc5 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+            fi
+            if ! command -v gnatprove >/dev/null 2>&1; then
+              ensure_pkgsrc
+              (cd /usr/pkgsrc/lang/spark2014-14 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+            fi
+            if ! command -v why3 >/dev/null 2>&1; then
+              ensure_pkgsrc
+              (cd /usr/pkgsrc/devel/why3 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean) || true
             fi
 
-            for d in /usr/pkg/gcc14-gnat/bin /usr/pkg/spark2014-14/bin; do
+            for d in /usr/pkg/gcc14-gnat/bin /usr/pkg/gcc15-gnat/bin /usr/pkg/spark2014-14/bin; do
               [ -d "$d" ] && PATH="${d}:${PATH}"
             done
             export PATH
 
-            why3 config detect
+            if command -v why3 >/dev/null 2>&1; then
+              why3 config detect || true
+            fi
 
           run: |
             set -eu
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
-            for d in /usr/pkg/gcc14-gnat/bin /usr/pkg/spark2014-14/bin; do
+            for p in gcc14-gnat gcc15-gnat gprbuild alire spark2014-14 cvc5 why3; do
+              if pkg_info -qe "$p" 2>/dev/null; then
+                for bin in $(pkg_info -qL "$p" 2>/dev/null | grep -E '/bin/(gnat|gnatmake|gcc|gprbuild|alr|gnatprove|cvc5|why3)$' || true); do
+                  d="$(dirname "$bin")"
+                  case ":${PATH}:" in
+                    *":${d}:"*) ;;
+                    *) PATH="${d}:${PATH}" ;;
+                  esac
+                done
+              fi
+            done
+            for d in /usr/pkg/gcc14-gnat/bin /usr/pkg/gcc15-gnat/bin /usr/pkg/spark2014-14/bin; do
               [ -d "$d" ] && PATH="${d}:${PATH}"
             done
             export PATH
 
-            # Build Alire workspace (fall back to system gprbuild if alire.toml depends on Linux-only gnatprove)
-            alr -n toolchain --select gnat gprbuild || true
-            alr -n build --validation || gprbuild -P siunertaq.gpr
+            uname -a
+            gnatprove --version
+            cvc5 --version
+
+            if command -v why3 >/dev/null 2>&1 && [ ! -f "${HOME}/.why3.conf" ]; then
+              why3 config detect || true
+            fi
+
+            # Build Alire workspace (fallback to system gprbuild if alire.toml lacks NetBSD binary crates)
+            if command -v alr >/dev/null 2>&1; then
+              alr -n toolchain --select gnat_external gprbuild || alr -n toolchain --select gnat gprbuild || true
+              alr -n build --validation || gprbuild -P siunertaq.gpr
+            else
+              gprbuild -P siunertaq.gpr
+            fi
 
             # Execute SPARK verification via CVC5 (--debug-save-vcs preserves .smt2 files)
             set +e
-            if alr exec -- which gnatprove >/dev/null 2>&1; then
-              alr exec -- gnatprove -P siunertaq.gpr --prover=cvc5 --debug-save-vcs
+            if command -v alr >/dev/null 2>&1 && alr -n exec -- which gnatprove >/dev/null 2>&1; then
+              alr -n exec -- gnatprove -P siunertaq.gpr --prover=cvc5 --debug-save-vcs
             else
               gnatprove -P siunertaq.gpr --prover=cvc5 --debug-save-vcs
             fi
@@ -97,7 +172,7 @@ jobs:
 
       - name: Persist verification artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: smt2-verification-artifacts
           path: ci-out/smt2-artifacts/
