@@ -12,7 +12,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Provision and Run SPARK Verification on NetBSD
         uses: vmactions/netbsd-vm@v1.5.3
@@ -31,32 +31,50 @@ jobs:
             NETBSD_REL="$(uname -r | cut -d_ -f1 | cut -d. -f1-2)"
             PKG_REPO="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}/All"
 
-            # Pass PKG_PATH only to pkg_add so pkgsrc source builds never fail on it
+            df -h
+
+            # Install pkgin if missing, and point repositories.conf explicitly to the target release
             if ! command -v pkgin >/dev/null 2>&1; then
               PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add pkgin || true
             fi
 
             if command -v pkgin >/dev/null 2>&1; then
+              mkdir -p /usr/pkg/etc/pkgin
+              echo "$PKG_REPO" > /usr/pkg/etc/pkgin/repositories.conf
+              rm -f /var/db/pkgin/pkg_install-err.log
               pkgin -y update
             fi
 
-            # Install packages individually so one missing binary does not abort the rest
-            for pkg in git curl unzip gmake gcc14-gnat gprbuild alire spark2014-14 cvc5 why3; do
+            install_bin_pkg() {
+              pkg="$1"
               if command -v pkgin >/dev/null 2>&1; then
                 pkgin -y install "$pkg" || true
-              else
-                PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add "$pkg" || true
+                pkgin -y clean || true
+                rm -rf /var/db/pkgin/cache/*
               fi
+              if ! pkg_info -qe "$pkg" 2>/dev/null; then
+                PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add -v "$pkg" || true
+              fi
+            }
+
+            # Install core toolchain and provers first to avoid exhausting disk space
+            # before gprbuild and spark2014-14 are installed.
+            # Note: alire depends on gcc13-gnat and why3 pulls in ~40 OCaml packages,
+            # so install them last.
+            for pkg in digest mktools cwrappers git curl unzip gmake gcc14-gnat gprbuild spark2014-14 cvc5 alire why3; do
+              install_bin_pkg "$pkg"
             done
 
             # Fallback to gcc15-gnat if gcc14-gnat binary was absent
             if ! pkg_info -qe gcc14-gnat 2>/dev/null && ! pkg_info -qe gcc15-gnat 2>/dev/null; then
-              if command -v pkgin >/dev/null 2>&1; then
-                pkgin -y install gcc15-gnat || true
-              else
-                PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add gcc15-gnat || true
-              fi
+              install_bin_pkg gcc15-gnat
             fi
+
+            if [ -s /var/db/pkgin/pkg_install-err.log ]; then
+              echo "=== /var/db/pkgin/pkg_install-err.log ==="
+              cat /var/db/pkgin/pkg_install-err.log
+            fi
+            df -h
 
             # Resolve toolchain bin directories dynamically
             for p in gcc14-gnat gcc15-gnat gprbuild alire spark2014-14 cvc5 why3; do
@@ -90,10 +108,6 @@ jobs:
               ensure_pkgsrc
               (cd /usr/pkgsrc/devel/gprbuild && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
             fi
-            if ! command -v alr >/dev/null 2>&1; then
-              ensure_pkgsrc
-              (cd /usr/pkgsrc/devel/alire && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean) || true
-            fi
             if ! command -v cvc5 >/dev/null 2>&1; then
               ensure_pkgsrc
               (cd /usr/pkgsrc/math/cvc5 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
@@ -101,10 +115,6 @@ jobs:
             if ! command -v gnatprove >/dev/null 2>&1; then
               ensure_pkgsrc
               (cd /usr/pkgsrc/lang/spark2014-14 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
-            fi
-            if ! command -v why3 >/dev/null 2>&1; then
-              ensure_pkgsrc
-              (cd /usr/pkgsrc/devel/why3 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean) || true
             fi
 
             for d in /usr/pkg/gcc14-gnat/bin /usr/pkg/gcc15-gnat/bin /usr/pkg/spark2014-14/bin; do
@@ -172,7 +182,7 @@ jobs:
 
       - name: Persist verification artifacts
         if: always()
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@v7.0.1
         with:
           name: smt2-verification-artifacts
           path: ci-out/smt2-artifacts/
