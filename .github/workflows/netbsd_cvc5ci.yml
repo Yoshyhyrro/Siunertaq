@@ -29,13 +29,15 @@ jobs:
             set -eu
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
             NETBSD_REL="$(uname -r | cut -d_ -f1 | cut -d. -f1-2)"
-            PKG_REPO="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}/All"
+            # 11.0 (2026Q3) lacks gcc15-gnat/gprbuild/coq binaries due to upstream bulk build failure;
+            # pin to 11.0_2026Q2 where the Ada/SPARK binary packages are available.
+            PKG_REPO="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}_2026Q2/All"
+            PKG_REPO_LATEST="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}/All"
 
             df -h
 
-            # Install pkgin if missing, and point repositories.conf explicitly to the target release
             if ! command -v pkgin >/dev/null 2>&1; then
-              PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add pkgin || true
+              PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add pkgin || PKG_PATH="$PKG_REPO_LATEST" /usr/sbin/pkg_add pkgin || true
             fi
 
             if command -v pkgin >/dev/null 2>&1; then
@@ -55,20 +57,14 @@ jobs:
               if ! pkg_info -qe "$pkg" 2>/dev/null; then
                 PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add -v "$pkg" || true
               fi
+              if ! pkg_info -qe "$pkg" 2>/dev/null; then
+                PKG_PATH="$PKG_REPO_LATEST" /usr/sbin/pkg_add -v "$pkg" || true
+              fi
             }
 
-            # Install core toolchain and provers first to avoid exhausting disk space
-            # before gprbuild and spark2014-14 are installed.
-            # Note: alire depends on gcc13-gnat and why3 pulls in ~40 OCaml packages,
-            # so install them last.
-            for pkg in digest mktools cwrappers git curl unzip gmake gcc14-gnat gprbuild spark2014-14 cvc5 alire why3; do
+            for pkg in digest mktools cwrappers git curl unzip gmake gcc14-gnat gcc15-gnat gprbuild spark2014-14 cvc5 alire why3; do
               install_bin_pkg "$pkg"
             done
-
-            # Fallback to gcc15-gnat if gcc14-gnat binary was absent
-            if ! pkg_info -qe gcc14-gnat 2>/dev/null && ! pkg_info -qe gcc15-gnat 2>/dev/null; then
-              install_bin_pkg gcc15-gnat
-            fi
 
             if [ -s /var/db/pkgin/pkg_install-err.log ]; then
               echo "=== /var/db/pkgin/pkg_install-err.log ==="
@@ -76,8 +72,35 @@ jobs:
             fi
             df -h
 
-            # Resolve toolchain bin directories dynamically
-            for p in gcc14-gnat gcc15-gnat gprbuild alire spark2014-14 cvc5 why3; do
+            # Keep base /usr/bin/gcc first on PATH during any pkgsrc source fallback
+            unset PKG_PATH
+            ensure_pkgsrc() {
+              if [ ! -d /usr/pkgsrc/mk ]; then
+                ftp -o /tmp/pkgsrc.tar.gz https://cdn.NetBSD.org/pub/pkgsrc/pkgsrc-2026Q2/pkgsrc.tar.gz
+                tar -xzf /tmp/pkgsrc.tar.gz -C /usr
+                rm -f /tmp/pkgsrc.tar.gz
+              fi
+            }
+
+            if ! pkg_info -qe gcc14-gnat 2>/dev/null && ! pkg_info -qe gcc15-gnat 2>/dev/null; then
+              ensure_pkgsrc
+              (cd /usr/pkgsrc/lang/gcc14-gnat && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+            fi
+            if ! pkg_info -qe gprbuild 2>/dev/null; then
+              ensure_pkgsrc
+              (cd /usr/pkgsrc/devel/gprbuild && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+            fi
+            if ! pkg_info -qe cvc5 2>/dev/null; then
+              ensure_pkgsrc
+              (cd /usr/pkgsrc/math/cvc5 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+            fi
+            if ! pkg_info -qe spark2014-14 2>/dev/null; then
+              ensure_pkgsrc
+              (cd /usr/pkgsrc/lang/spark2014-14 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+            fi
+
+            # Only add GNAT/SPARK bin directories to PATH after all pkgsrc source builds finish
+            for p in gcc15-gnat gcc14-gnat gprbuild alire spark2014-14 cvc5 why3; do
               if pkg_info -qe "$p" 2>/dev/null; then
                 for bin in $(pkg_info -qL "$p" 2>/dev/null | grep -E '/bin/(gnat|gnatmake|gcc|gprbuild|alr|gnatprove|cvc5|why3)$' || true); do
                   d="$(dirname "$bin")"
@@ -88,36 +111,7 @@ jobs:
                 done
               fi
             done
-            export PATH
-
-            # Source-build fallback only for missing core packages
-            unset PKG_PATH
-            ensure_pkgsrc() {
-              if [ ! -d /usr/pkgsrc/mk ]; then
-                ftp -o /tmp/pkgsrc.tar.gz https://cdn.NetBSD.org/pub/pkgsrc/stable/pkgsrc.tar.gz
-                tar -xzf /tmp/pkgsrc.tar.gz -C /usr
-                rm -f /tmp/pkgsrc.tar.gz
-              fi
-            }
-
-            if ! command -v gnatmake >/dev/null 2>&1; then
-              ensure_pkgsrc
-              (cd /usr/pkgsrc/lang/gcc14-gnat && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
-            fi
-            if ! command -v gprbuild >/dev/null 2>&1; then
-              ensure_pkgsrc
-              (cd /usr/pkgsrc/devel/gprbuild && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
-            fi
-            if ! command -v cvc5 >/dev/null 2>&1; then
-              ensure_pkgsrc
-              (cd /usr/pkgsrc/math/cvc5 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
-            fi
-            if ! command -v gnatprove >/dev/null 2>&1; then
-              ensure_pkgsrc
-              (cd /usr/pkgsrc/lang/spark2014-14 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
-            fi
-
-            for d in /usr/pkg/gcc14-gnat/bin /usr/pkg/gcc15-gnat/bin /usr/pkg/spark2014-14/bin; do
+            for d in /usr/pkg/gcc15-gnat/bin /usr/pkg/gcc14-gnat/bin /usr/pkg/spark2014-14/bin; do
               [ -d "$d" ] && PATH="${d}:${PATH}"
             done
             export PATH
@@ -129,7 +123,7 @@ jobs:
           run: |
             set -eu
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
-            for p in gcc14-gnat gcc15-gnat gprbuild alire spark2014-14 cvc5 why3; do
+            for p in gcc15-gnat gcc14-gnat gprbuild alire spark2014-14 cvc5 why3; do
               if pkg_info -qe "$p" 2>/dev/null; then
                 for bin in $(pkg_info -qL "$p" 2>/dev/null | grep -E '/bin/(gnat|gnatmake|gcc|gprbuild|alr|gnatprove|cvc5|why3)$' || true); do
                   d="$(dirname "$bin")"
@@ -140,12 +134,13 @@ jobs:
                 done
               fi
             done
-            for d in /usr/pkg/gcc14-gnat/bin /usr/pkg/gcc15-gnat/bin /usr/pkg/spark2014-14/bin; do
+            for d in /usr/pkg/gcc15-gnat/bin /usr/pkg/gcc14-gnat/bin /usr/pkg/spark2014-14/bin; do
               [ -d "$d" ] && PATH="${d}:${PATH}"
             done
             export PATH
 
             uname -a
+            which gprbuild gnatprove cvc5
             gnatprove --version
             cvc5 --version
 
