@@ -1,0 +1,112 @@
+name: CVC5 Verification Pipeline (NetBSD riscv64 Native)
+
+on:
+  push:
+    branches: [ "main","feature/**" ]
+  pull_request:
+
+jobs:
+  verify-spark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Provision and Run SPARK Verification on NetBSD/riscv64
+        uses: vmactions/netbsd-vm@v1
+        with:
+          release: "11.0"
+          # NOTE: Currently riscv64 lacks GNAT bootstrap and binary packages for
+          # gcc14-gnat / spark2014-14 / alire. Use arch: x86_64 if you want a
+          # working NetBSD run today.
+          arch: riscv64
+          # NetBSD defaults to csh; enable POSIX /bin/sh for prepare and run blocks
+          usesh: true
+          sync: rsync
+          copyback: true
+          mem: 6144
+          cache-after-prepare: true
+          prepare: |
+            set -eu
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+            NETBSD_REL="$(uname -r | cut -d_ -f1 | cut -d. -f1-2)"
+            export PKG_PATH="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}/All"
+
+            # Use pkg_add / pkgin on NetBSD instead of apt-get
+            /usr/sbin/pkg_add pkgin || true
+            if command -v pkgin >/dev/null 2>&1; then
+              pkgin -y update
+              # Install SPARK/Ada toolchain and provers via pkgsrc instead of Linux Alire binaries
+              pkgin -y install git curl unzip gmake gcc14-gnat gprbuild alire spark2014-14 why3 cvc5 || true
+            fi
+
+            # Fall back to building from pkgsrc source if binary packages are unavailable
+            if ! command -v gnatprove >/dev/null 2>&1 || ! command -v cvc5 >/dev/null 2>&1; then
+              if [ ! -d /usr/pkgsrc/mk ]; then
+                ftp -o /tmp/pkgsrc.tar.gz https://cdn.NetBSD.org/pub/pkgsrc/stable/pkgsrc.tar.gz
+                tar -xzf /tmp/pkgsrc.tar.gz -C /usr
+                rm -f /tmp/pkgsrc.tar.gz
+              fi
+              for pkg in lang/gcc14-gnat devel/gprbuild devel/alire devel/why3 math/cvc5 lang/spark2014-14; do
+                (
+                  cd "/usr/pkgsrc/${pkg}"
+                  make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean
+                )
+              done
+            fi
+
+            for d in /usr/pkg/gcc14-gnat/bin /usr/pkg/spark2014-14/bin; do
+              [ -d "$d" ] && PATH="${d}:${PATH}"
+            done
+            export PATH
+
+            why3 config detect
+
+          run: |
+            set -eu
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+            for d in /usr/pkg/gcc14-gnat/bin /usr/pkg/spark2014-14/bin; do
+              [ -d "$d" ] && PATH="${d}:${PATH}"
+            done
+            export PATH
+
+            # Build Alire workspace (fall back to system gprbuild if alire.toml depends on Linux-only gnatprove)
+            alr -n toolchain --select gnat gprbuild || true
+            alr -n build --validation || gprbuild -P siunertaq.gpr
+
+            # Execute SPARK verification via CVC5 (--debug-save-vcs preserves .smt2 files)
+            set +e
+            if alr exec -- which gnatprove >/dev/null 2>&1; then
+              alr exec -- gnatprove -P siunertaq.gpr --prover=cvc5 --debug-save-vcs
+            else
+              gnatprove -P siunertaq.gpr --prover=cvc5 --debug-save-vcs
+            fi
+            PROVE_STATUS=$?
+            set -e
+
+            # Aggregate SMT2 artifacts inside workspace (synced back to host via copyback: true)
+            STAGING_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/ada-cvc5"
+            mkdir -p "$STAGING_DIR"
+            echo "$PROVE_STATUS" > "${GITHUB_WORKSPACE}/ci-out/prove.exit"
+
+            if [ -d "obj/gnatprove" ]; then
+              find obj/gnatprove -name "*.smt2" -exec cp {} "$STAGING_DIR/" \;
+            fi
+
+      - name: Persist verification artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smt2-verification-artifacts
+          path: ci-out/smt2-artifacts/
+          retention-days: 7
+
+      - name: Fail job if gnatprove failed
+        if: always()
+        run: |
+          if [ -f "ci-out/prove.exit" ]; then
+            exit "$(cat ci-out/prove.exit)"
+          fi
+          exit 1
