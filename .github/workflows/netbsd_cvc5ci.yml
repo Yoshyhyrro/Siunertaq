@@ -1,4 +1,4 @@
-name: CVC5 Verification Pipeline (NetBSD)
+name: CVC5 Verification Pipeline (NetBSD x86_64 -> riscv64)
 
 on:
   push:
@@ -6,7 +6,8 @@ on:
   pull_request:
 
 jobs:
-  verify-spark:
+  # Job 1: Generate .smt2 VCs on NetBSD 11.0 (x86_64) where Ada/SPARK binaries are available
+  generate-smt2-netbsd-x86_64:
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -14,27 +15,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
 
-      - name: Provision and Run SPARK Verification on NetBSD
+      - name: Provision and Generate SPARK VCs on NetBSD/x86_64
         uses: vmactions/netbsd-vm@v1.5.3
         with:
           release: "11.0"
           arch: x86_64
-          # NetBSD defaults to csh; enable POSIX /bin/sh for prepare and run blocks
           usesh: true
           sync: rsync
           copyback: true
           mem: 6144
           cache-after-prepare: true
+          cache-after-prepare-key-suffix: netbsd-x86_64-spark
           prepare: |
             set -eu
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
             NETBSD_REL="$(uname -r | cut -d_ -f1 | cut -d. -f1-2)"
-            # 11.0 (2026Q3) lacks gcc15-gnat/gprbuild/coq binaries due to upstream bulk build failure;
-            # pin to 11.0_2026Q2 where the Ada/SPARK binary packages are available.
             PKG_REPO="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}_2026Q2/All"
             PKG_REPO_LATEST="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}/All"
-
-            df -h
 
             if ! command -v pkgin >/dev/null 2>&1; then
               PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add pkgin || PKG_PATH="$PKG_REPO_LATEST" /usr/sbin/pkg_add pkgin || true
@@ -55,10 +52,10 @@ jobs:
                 rm -rf /var/db/pkgin/cache/*
               fi
               if ! pkg_info -qe "$pkg" 2>/dev/null; then
-                PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add -v "$pkg" || true
+                PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add "$pkg" || true
               fi
               if ! pkg_info -qe "$pkg" 2>/dev/null; then
-                PKG_PATH="$PKG_REPO_LATEST" /usr/sbin/pkg_add -v "$pkg" || true
+                PKG_PATH="$PKG_REPO_LATEST" /usr/sbin/pkg_add "$pkg" || true
               fi
             }
 
@@ -66,13 +63,6 @@ jobs:
               install_bin_pkg "$pkg"
             done
 
-            if [ -s /var/db/pkgin/pkg_install-err.log ]; then
-              echo "=== /var/db/pkgin/pkg_install-err.log ==="
-              cat /var/db/pkgin/pkg_install-err.log
-            fi
-            df -h
-
-            # Keep base /usr/bin/gcc first on PATH during any pkgsrc source fallback
             unset PKG_PATH
             ensure_pkgsrc() {
               if [ ! -d /usr/pkgsrc/mk ]; then
@@ -84,22 +74,22 @@ jobs:
 
             if ! pkg_info -qe gcc14-gnat 2>/dev/null && ! pkg_info -qe gcc15-gnat 2>/dev/null; then
               ensure_pkgsrc
-              (cd /usr/pkgsrc/lang/gcc14-gnat && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+              (cd /usr/pkgsrc/lang/gcc14-gnat && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends)
             fi
             if ! pkg_info -qe gprbuild 2>/dev/null; then
               ensure_pkgsrc
-              (cd /usr/pkgsrc/devel/gprbuild && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+              (cd /usr/pkgsrc/devel/gprbuild && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends)
             fi
             if ! pkg_info -qe cvc5 2>/dev/null; then
               ensure_pkgsrc
-              (cd /usr/pkgsrc/math/cvc5 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+              (cd /usr/pkgsrc/math/cvc5 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends)
             fi
             if ! pkg_info -qe spark2014-14 2>/dev/null; then
               ensure_pkgsrc
-              (cd /usr/pkgsrc/lang/spark2014-14 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean)
+              (cd /usr/pkgsrc/lang/spark2014-14 && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends)
             fi
+            rm -rf /usr/pkgsrc
 
-            # Only add GNAT/SPARK bin directories to PATH after all pkgsrc source builds finish
             for p in gcc15-gnat gcc14-gnat gprbuild alire spark2014-14 cvc5 why3; do
               if pkg_info -qe "$p" 2>/dev/null; then
                 for bin in $(pkg_info -qL "$p" 2>/dev/null | grep -E '/bin/(gnat|gnatmake|gcc|gprbuild|alr|gnatprove|cvc5|why3)$' || true); do
@@ -139,16 +129,10 @@ jobs:
             done
             export PATH
 
-            uname -a
-            which gprbuild gnatprove cvc5
-            gnatprove --version
-            cvc5 --version
-
             if command -v why3 >/dev/null 2>&1 && [ ! -f "${HOME}/.why3.conf" ]; then
               why3 config detect || true
             fi
 
-            # Build Alire workspace (fallback to system gprbuild if alire.toml lacks NetBSD binary crates)
             if command -v alr >/dev/null 2>&1; then
               alr -n toolchain --select gnat_external gprbuild || alr -n toolchain --select gnat gprbuild || true
               alr -n build --validation || gprbuild -P siunertaq.gpr
@@ -156,7 +140,6 @@ jobs:
               gprbuild -P siunertaq.gpr
             fi
 
-            # Execute SPARK verification via CVC5 (--debug-save-vcs preserves .smt2 files)
             set +e
             if command -v alr >/dev/null 2>&1 && alr -n exec -- which gnatprove >/dev/null 2>&1; then
               alr -n exec -- gnatprove -P siunertaq.gpr --prover=cvc5 --debug-save-vcs
@@ -166,7 +149,6 @@ jobs:
             PROVE_STATUS=$?
             set -e
 
-            # Aggregate SMT2 artifacts inside workspace (synced back to host via copyback: true)
             STAGING_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/ada-cvc5"
             mkdir -p "$STAGING_DIR"
             echo "$PROVE_STATUS" > "${GITHUB_WORKSPACE}/ci-out/prove.exit"
@@ -175,18 +157,146 @@ jobs:
               find obj/gnatprove -name "*.smt2" -exec cp {} "$STAGING_DIR/" \;
             fi
 
-      - name: Persist verification artifacts
+      - name: Upload generated SMT2 VCs
         if: always()
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: smt2-verification-artifacts
-          path: ci-out/smt2-artifacts/
-          retention-days: 7
+          name: smt2-generated-vcs
+          path: ci-out/smt2-artifacts/ada-cvc5/
+          retention-days: 1
 
       - name: Fail job if gnatprove failed
         if: always()
         run: |
           if [ -f "ci-out/prove.exit" ]; then
             exit "$(cat ci-out/prove.exit)"
+          fi
+          exit 1
+
+  # Job 2: Build/install cvc5 and verify generated .smt2 files inside NetBSD 11.0 (riscv64) VM
+  verify-cvc5-netbsd-riscv64:
+    needs: generate-smt2-netbsd-x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Download SMT2 VCs
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: smt2-generated-vcs
+          path: ci-out/smt2-artifacts/ada-cvc5
+
+      - name: Verify SMT2 VCs with CVC5 on NetBSD/riscv64
+        uses: vmactions/netbsd-vm@v1.5.3
+        with:
+          release: "11.0"
+          arch: riscv64
+          usesh: true
+          sync: rsync
+          copyback: true
+          mem: 6144
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: netbsd-riscv64-cvc5
+          prepare: |
+            set -eu
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+            NETBSD_REL="$(uname -r | cut -d_ -f1 | cut -d. -f1-2)"
+            PKG_REPO="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}_2026Q2/All"
+            PKG_REPO_LATEST="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}/All"
+
+            df -h
+
+            if ! command -v pkgin >/dev/null 2>&1; then
+              PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add pkgin || PKG_PATH="$PKG_REPO_LATEST" /usr/sbin/pkg_add pkgin || true
+            fi
+
+            if command -v pkgin >/dev/null 2>&1; then
+              mkdir -p /usr/pkg/etc/pkgin
+              echo "$PKG_REPO" > /usr/pkg/etc/pkgin/repositories.conf
+              rm -f /var/db/pkgin/pkg_install-err.log
+              pkgin -y update
+            fi
+
+            install_bin_pkg() {
+              pkg="$1"
+              if command -v pkgin >/dev/null 2>&1; then
+                pkgin -y install "$pkg" || true
+                pkgin -y clean || true
+                rm -rf /var/db/pkgin/cache/*
+              fi
+              if ! pkg_info -qe "$pkg" 2>/dev/null; then
+                PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add "$pkg" || true
+              fi
+              if ! pkg_info -qe "$pkg" 2>/dev/null; then
+                PKG_PATH="$PKG_REPO_LATEST" /usr/sbin/pkg_add "$pkg" || true
+              fi
+            }
+
+            # Pre-install build tools and dependencies as binaries to minimize QEMU TCG compile time
+            for pkg in digest mktools cwrappers gmake pkgconf cmake ninja-build gmp bison flex gsed python313 python312 cadical cvc5; do
+              install_bin_pkg "$pkg"
+            done
+
+            # Build math/cvc5 from pkgsrc if binary package is unavailable
+            if ! pkg_info -qe cvc5 2>/dev/null; then
+              unset PKG_PATH
+              ftp -o /tmp/pkgsrc.tar.gz https://cdn.NetBSD.org/pub/pkgsrc/pkgsrc-2026Q3/pkgsrc.tar.gz
+              tar -xzf /tmp/pkgsrc.tar.gz -C /usr
+              rm -f /tmp/pkgsrc.tar.gz
+              cd /usr/pkgsrc/math/cvc5
+              make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends
+              rm -rf /usr/pkgsrc
+            fi
+
+            df -h
+
+          run: |
+            set -eu
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+            uname -a
+            which cvc5
+            cvc5 --version
+
+            SMT2_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/ada-cvc5"
+            LOG_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/netbsd-riscv64-logs"
+            mkdir -p "$LOG_DIR"
+
+            VERIFY_STATUS=0
+            FILE_COUNT=0
+            for smt in "$SMT2_DIR"/*.smt2; do
+              [ -e "$smt" ] || continue
+              FILE_COUNT=$((FILE_COUNT + 1))
+              base="$(basename "$smt")"
+              echo "Verifying $base on NetBSD/riscv64..."
+              set +e
+              cvc5 --lang=smt2 "$smt" > "${LOG_DIR}/${base}.out" 2>&1
+              rc=$?
+              set -e
+              if [ "$rc" -ne 0 ]; then
+                VERIFY_STATUS=$rc
+              fi
+            done
+
+            if [ "$FILE_COUNT" -eq 0 ]; then
+              echo "No .smt2 files found in $SMT2_DIR" >&2
+              VERIFY_STATUS=1
+            fi
+
+            echo "$VERIFY_STATUS" > "${GITHUB_WORKSPACE}/ci-out/cvc5.exit"
+
+      - name: Persist verification artifacts
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: smt2-verification-artifacts-netbsd-riscv64
+          path: ci-out/smt2-artifacts/
+          retention-days: 7
+
+      - name: Check CVC5 exit status
+        if: always()
+        run: |
+          if [ -f "ci-out/cvc5.exit" ]; then
+            exit "$(cat ci-out/cvc5.exit)"
           fi
           exit 1
