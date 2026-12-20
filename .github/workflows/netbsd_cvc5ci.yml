@@ -219,7 +219,7 @@ jobs:
           copyback: true
           mem: 10240
           cache-after-prepare: true
-          cache-after-prepare-key-suffix: netbsd-riscv64-cvc5-v4
+          cache-after-prepare-key-suffix: netbsd-riscv64-cvc5-v5
           prepare: |
             set -eu
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -297,14 +297,19 @@ jobs:
                 fi
               done
 
-              echo "=== /usr/pkgsrc/math/symfpu/Makefile ==="
-              cat /usr/pkgsrc/math/symfpu/Makefile
-              if [ -d /usr/pkgsrc/math/symfpu/patches ]; then
-                ls -la /usr/pkgsrc/math/symfpu/patches
-              fi
-
+              # Strip Intel-only compiler flags (-msse2 -mfpmath=sse -mfma -mno-fma4)
+              # from symfpu after pkgsrc extraction/patching so riscv64 g++ can build it.
               if ! pkg_info -qe symfpu 2>/dev/null; then
-                (cd /usr/pkgsrc/math/symfpu && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends)
+                (
+                  cd /usr/pkgsrc/math/symfpu
+                  make BATCH=yes patch
+                  find work -type f \( -name 'Makefile*' -o -name 'flags*' -o -name '*.mk' \) | while IFS= read -r f; do
+                    sed -e 's/-msse2//g' -e 's/-mfpmath=sse//g' -e 's/-mfma//g' -e 's/-mno-fma4//g' "$f" > "${f}.tmp"
+                    mv "${f}.tmp" "$f"
+                  done
+                  grep -rn 'msse2' work || true
+                  make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends
+                )
               fi
 
               cd /usr/pkgsrc/math/cvc5
