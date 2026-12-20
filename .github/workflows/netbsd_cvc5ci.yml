@@ -2,11 +2,11 @@ name: CVC5 Verification Pipeline (NetBSD x86_64 -> riscv64)
 
 on:
   push:
-    branches: [ "main","feature/**" ]
+    branches: [ "main", "feature/**" ]
   pull_request:
 
 jobs:
-  # Job 1: Generate .smt2 VCs on NetBSD 11.1 (x86_64) where Ada/SPARK binaries are available
+  # Job 1: Generate .smt2 VCs on NetBSD 11.0 (x86_64) where Ada/SPARK binaries are available
   generate-smt2-netbsd-x86_64:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -18,7 +18,7 @@ jobs:
       - name: Provision and Generate SPARK VCs on NetBSD/x86_64
         uses: vmactions/netbsd-vm@v1.5.3
         with:
-          release: "11.1"
+          release: "11.0"
           arch: x86_64
           usesh: true
           sync: rsync
@@ -30,28 +30,51 @@ jobs:
             set -eu
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
             NETBSD_REL="$(uname -r | cut -d_ -f1 | cut -d. -f1-2)"
-            PKG_REPO="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}_2026Q2/All"
-            PKG_REPO_LATEST="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}/All"
+            NETBSD_MAJOR="$(echo "$NETBSD_REL" | cut -d. -f1)"
+            ARCH_P="$(uname -p)"
+            BASE_PKG_URL="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/${ARCH_P}"
+
+            # Prefer 11.0_2026Q2 where Ada/SPARK binaries (gcc14-gnat/gprbuild/spark2014-14) exist,
+            # while remaining resilient if release differs.
+            CANDIDATE_REPOS="
+            ${BASE_PKG_URL}/${NETBSD_REL}_2026Q2/All
+            ${BASE_PKG_URL}/${NETBSD_MAJOR}.0_2026Q2/All
+            ${BASE_PKG_URL}/${NETBSD_REL}/All
+            ${BASE_PKG_URL}/${NETBSD_MAJOR}.0_2026Q3/All
+            "
 
             if ! command -v pkgin >/dev/null 2>&1; then
-              PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add pkgin || PKG_PATH="$PKG_REPO_LATEST" /usr/sbin/pkg_add pkgin || true
+              for cand in $CANDIDATE_REPOS; do
+                if PKG_PATH="$cand" /usr/sbin/pkg_add pkgin; then
+                  break
+                fi
+              done
             fi
 
+            PKG_REPO=""
             if command -v pkgin >/dev/null 2>&1; then
               mkdir -p /usr/pkg/etc/pkgin
-              echo "$PKG_REPO" > /usr/pkg/etc/pkgin/repositories.conf
               rm -f /var/db/pkgin/pkg_install-err.log
-              pkgin -y update
+              for cand in $CANDIDATE_REPOS; do
+                echo "$cand" > /usr/pkg/etc/pkgin/repositories.conf
+                if pkgin -y update; then
+                  PKG_REPO="$cand"
+                  echo "Selected binary repository: $PKG_REPO"
+                  break
+                fi
+              done
             fi
+
+            PKG_REPO_LATEST="${BASE_PKG_URL}/${NETBSD_REL}/All"
 
             install_bin_pkg() {
               pkg="$1"
-              if command -v pkgin >/dev/null 2>&1; then
+              if [ -n "$PKG_REPO" ] && command -v pkgin >/dev/null 2>&1; then
                 pkgin -y install "$pkg" || true
                 pkgin -y clean || true
                 rm -rf /var/db/pkgin/cache/*
               fi
-              if ! pkg_info -qe "$pkg" 2>/dev/null; then
+              if [ -n "$PKG_REPO" ] && ! pkg_info -qe "$pkg" 2>/dev/null; then
                 PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add "$pkg" || true
               fi
               if ! pkg_info -qe "$pkg" 2>/dev/null; then
@@ -328,7 +351,7 @@ jobs:
 
       - name: Persist verification artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.1
         with:
           name: smt2-verification-artifacts-netbsd-riscv64
           path: ci-out/smt2-artifacts/
