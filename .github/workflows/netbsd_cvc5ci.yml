@@ -189,7 +189,7 @@ jobs:
       - name: Verify SMT2 VCs with CVC5 on NetBSD/riscv64
         uses: vmactions/netbsd-vm@v1.5.3
         with:
-          release: "11.0"
+          release: "11.1"
           arch: riscv64
           usesh: true
           sync: rsync
