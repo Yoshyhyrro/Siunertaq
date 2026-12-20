@@ -194,9 +194,9 @@ jobs:
           usesh: true
           sync: rsync
           copyback: true
-          mem: 6144
+          mem: 10240
           cache-after-prepare: true
-          cache-after-prepare-key-suffix: netbsd-riscv64-cvc5-v2
+          cache-after-prepare-key-suffix: netbsd-riscv64-cvc5-v3
           prepare: |
             set -eu
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -205,6 +205,7 @@ jobs:
             PKG_REPO_LATEST="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/${NETBSD_REL}/All"
 
             df -h
+            c++ --version || true
 
             if ! command -v pkgin >/dev/null 2>&1; then
               PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add pkgin || PKG_PATH="$PKG_REPO_LATEST" /usr/sbin/pkg_add pkgin || true
@@ -232,11 +233,9 @@ jobs:
               fi
             }
 
-            # Pre-install build/tool dependencies including git-base and pyparsing as binaries
-            # so pkgsrc does not try to rebuild git-base/pcre2 from source.
             for pkg in \
               digest mktools cwrappers gmake pkgconf cmake ninja-build \
-              git-base gmp bison flex gsed m4 perl \
+              git-base gmp mpfr libpoly bison flex gsed m4 perl \
               python314 python313 python312 \
               py314-pyparsing py313-pyparsing py312-pyparsing \
               symfpu cadical cvc5
@@ -244,14 +243,31 @@ jobs:
               install_bin_pkg "$pkg"
             done
 
-            pkg_info || true
-
             # Build math/cvc5 from pkgsrc if binary package is unavailable
             if ! pkg_info -qe cvc5 2>/dev/null; then
               unset PKG_PATH
               ftp -o /tmp/pkgsrc.tar.gz https://cdn.NetBSD.org/pub/pkgsrc/pkgsrc-2026Q3/pkgsrc.tar.gz
               tar -xzf /tmp/pkgsrc.tar.gz -C /usr
               rm -f /tmp/pkgsrc.tar.gz
+
+              # Lift x86-only platform restriction on portable C++ template package math/symfpu
+              for mf in /usr/pkgsrc/math/symfpu/Makefile /usr/pkgsrc/math/cvc5/Makefile; do
+                if [ -f "$mf" ]; then
+                  cp "$mf" "${mf}.orig"
+                  grep -Ev '^(ONLY|NOT)_FOR_PLATFORM' "${mf}.orig" > "$mf"
+                fi
+              done
+
+              echo "=== /usr/pkgsrc/math/symfpu/Makefile ==="
+              cat /usr/pkgsrc/math/symfpu/Makefile
+              if [ -d /usr/pkgsrc/math/symfpu/patches ]; then
+                ls -la /usr/pkgsrc/math/symfpu/patches
+              fi
+
+              if ! pkg_info -qe symfpu 2>/dev/null; then
+                (cd /usr/pkgsrc/math/symfpu && make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends)
+              fi
+
               cd /usr/pkgsrc/math/cvc5
               make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends
               rm -rf /usr/pkgsrc
