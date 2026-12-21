@@ -198,6 +198,79 @@ jobs:
           fi
           exit 1
 
+  # Capture the actual SMT-LIB queries Stainless sends to cvc5 for the shared
+  # NamespaceCanon core; the NetBSD/riscv64 job replays these as a separate suite.
+  generate-namespacecanon-smt2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download Stainless standalone release
+        run: |
+          set -euo pipefail
+          STAINLESS_VERSION="0.11.6"
+          STAINLESS_DIR="${RUNNER_TEMP}/stainless"
+          mkdir -p "$STAINLESS_DIR"
+          curl -fL --retry 3 \
+            "https://github.com/epfl-lara/stainless/releases/download/v${STAINLESS_VERSION}/stainless-dotty-standalone-${STAINLESS_VERSION}-linux.zip" \
+            -o "${RUNNER_TEMP}/stainless.zip"
+          unzip -q "${RUNNER_TEMP}/stainless.zip" -d "$STAINLESS_DIR"
+          chmod +x "$STAINLESS_DIR/stainless" "$STAINLESS_DIR/cvc5/cvc5"
+
+      - name: Run Stainless and capture cvc5 inputs
+        run: |
+          set -euo pipefail
+          STAINLESS_DIR="${RUNNER_TEMP}/stainless"
+          WRAPPER_DIR="${RUNNER_TEMP}/cvc5-wrapper"
+          CAPTURE_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/namespacecanon-cvc5"
+          mkdir -p "$WRAPPER_DIR" "$CAPTURE_DIR"
+
+          cat > "${WRAPPER_DIR}/cvc5" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          : "${STAINLESS_REAL_CVC5:?STAINLESS_REAL_CVC5 is required}"
+          : "${STAINLESS_CAPTURE_DIR:?STAINLESS_CAPTURE_DIR is required}"
+          capture_file="$(mktemp "${STAINLESS_CAPTURE_DIR}/query-XXXXXXXX.smt2")"
+          tee "$capture_file" | "$STAINLESS_REAL_CVC5" "$@"
+          EOF
+          chmod +x "${WRAPPER_DIR}/cvc5"
+
+          export STAINLESS_REAL_CVC5="${STAINLESS_DIR}/cvc5/cvc5"
+          export STAINLESS_CAPTURE_DIR="$CAPTURE_DIR"
+          export PATH="${WRAPPER_DIR}:${STAINLESS_DIR}:${PATH}"
+
+          "${STAINLESS_DIR}/stainless" \
+            --debug=solver \
+            --solvers=smt-cvc5 \
+            --timeout=30 \
+            modules/core/src/main/scala/io/siunertaq/NamespaceCanonCore.scala \
+            modules/core/src/stainless/scala/io/siunertaq/NamespaceCanonProof.scala
+
+          CAPTURE_COUNT="$(find "$CAPTURE_DIR" -type f -name '*.smt2' -size +0c | wc -l)"
+          if [ "$CAPTURE_COUNT" -eq 0 ]; then
+            echo "Stainless did not produce any non-empty cvc5 SMT-LIB inputs" >&2
+            exit 1
+          fi
+          echo "Captured ${CAPTURE_COUNT} non-empty cvc5 SMT-LIB input(s)"
+
+      - name: Upload NamespaceCanon SMT2 inputs
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: namespacecanon-stainless-smt2
+          path: ci-out/smt2-artifacts/namespacecanon-cvc5/
+          if-no-files-found: error
+          retention-days: 7
+
   # Job 2: Cross-compile NetBSD 11.1 (riscv64) cvc5 binary on native Linux x86_64
   cross-compile-cvc5-netbsd-riscv64:
     runs-on: ubuntu-latest
@@ -431,7 +504,7 @@ jobs:
 
   # Job 3: Verify generated and release .smt2 files inside NetBSD 11.1 (riscv64) VM
   verify-cvc5-netbsd-riscv64:
-    needs: [ generate-smt2-netbsd-x86_64, cross-compile-cvc5-netbsd-riscv64 ]
+    needs: [ generate-smt2-netbsd-x86_64, generate-namespacecanon-smt2, cross-compile-cvc5-netbsd-riscv64 ]
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -441,6 +514,12 @@ jobs:
         with:
           name: smt2-generated-vcs
           path: ci-out/smt2-artifacts/ada-cvc5
+
+      - name: Download NamespaceCanon Stainless SMT2 inputs
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: namespacecanon-stainless-smt2
+          path: ci-out/smt2-artifacts/namespacecanon-cvc5
 
       - name: Download SMT2 files from latest GitHub Release
         env:
@@ -496,7 +575,7 @@ jobs:
 
             VERIFY_STATUS=0
             FILE_COUNT=0
-            for suite in ada-cvc5 release-cvc5; do
+            for suite in ada-cvc5 release-cvc5 namespacecanon-cvc5; do
               SMT2_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/${suite}"
               LOG_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/netbsd-riscv64-logs/${suite}"
               mkdir -p "$LOG_DIR"
