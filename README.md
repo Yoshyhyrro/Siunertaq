@@ -299,6 +299,20 @@ The two bridges are deliberately kept at arm's length: `z3-bridge` links against
 sbt compile
 ```
 
+### Stainless verification
+
+`stainless` is not an sbt command. Stainless provides a standalone CLI and an sbt plugin; the plugin runs verification as part of `compile` and does not add a `stainless` task.
+
+To run the standalone CLI, install the [latest Stainless release](https://github.com/epfl-lara/stainless/releases), put its launcher on `PATH`, and pass the Stainless-compatible Scala source file(s) to verify:
+
+```bash
+stainless --debug=solver --solvers=smt-z3 path/to/Source.scala
+```
+
+`--debug=solver` enables solver diagnostics; `--solvers=smt-z3` selects the SMT-LIB Z3 backend and requires `z3` on `PATH`. Stainless supports a subset of Scala, so this is not expected to accept every source file in this repository.
+
+The official sbt plugin is not enabled in this build. Stainless plugin releases are tied to the exact Scala compiler version they bundle: for example, Stainless v0.11.6 is built for `3.11.0-RC1-bin-20261213-84c455a-NIGHTLY`, while this project uses Scala `3.10.1`. Enabling that plugin here would fail its Scala-version compatibility check; do not use `sbt "stainless ..."` or expect `sbt compile` to run Stainless until a plugin release supports this project's compiler version. Ordinary project compilation remains available with `sbt compile`.
+
 To run the threshold tests and exercise both solver bridges:
 
 ```bash
