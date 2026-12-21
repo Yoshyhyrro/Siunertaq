@@ -1,4 +1,4 @@
-name: CVC5 Verification Pipeline (NetBSD x86_64 -> riscv64)
+name: CVC5 Verification Pipeline (NetBSD x86_64 + Cross-Compiled riscv64)
 
 on:
   push:
@@ -34,8 +34,6 @@ jobs:
             ARCH_P="$(uname -p)"
             BASE_PKG_URL="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/${ARCH_P}"
 
-            # Prefer 11.0_2026Q2 where Ada/SPARK binaries (gcc14-gnat/gprbuild/spark2014-14) exist,
-            # while remaining resilient if release differs.
             CANDIDATE_REPOS="
             ${BASE_PKG_URL}/${NETBSD_REL}_2026Q2/All
             ${BASE_PKG_URL}/${NETBSD_MAJOR}.0_2026Q2/All
@@ -196,11 +194,242 @@ jobs:
           fi
           exit 1
 
-  # Job 2: Build/install cvc5 and verify generated .smt2 files inside NetBSD 11.1 (riscv64) VM
-  verify-cvc5-netbsd-riscv64:
-    needs: generate-smt2-netbsd-x86_64
+  # Job 2: Cross-compile NetBSD 11.1 (riscv64) cvc5 binary on native Linux x86_64
+  cross-compile-cvc5-netbsd-riscv64:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 90
+
+    steps:
+      - name: Restore cached NetBSD/riscv64 cross-toolchain and deps
+        id: cache-toolchain
+        uses: actions/cache@v5
+        with:
+          path: ~/netbsd-riscv64/toolchain
+          key: netbsd-11.1-riscv64-toolchain-v1
+
+      - name: Restore cached cross-compiled cvc5 binary
+        id: cache-cvc5
+        uses: actions/cache@v5
+        with:
+          path: ~/netbsd-riscv64/cvc5-out
+          key: netbsd-11.1-riscv64-cvc5-1.4.2-v1
+
+      - name: Install host build dependencies
+        if: steps.cache-cvc5.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential zlib1g-dev flex bison gperf texinfo \
+            cmake ninja-build curl git file xz-utils \
+            python3 python3-pyparsing python3-tomli
+
+      - name: Build NetBSD 11.1 riscv64 sysroot, toolchain, GMP, and MPFR
+        if: steps.cache-cvc5.outputs.cache-hit != 'true' && steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          BASE_DIR="${HOME}/netbsd-riscv64/toolchain"
+          SYSROOT="${BASE_DIR}/sysroot"
+          TOOLS_DIR="${BASE_DIR}/tools"
+          DEPS_DIR="${BASE_DIR}/deps"
+          WRAP_DIR="${BASE_DIR}/wrap"
+          WORK_SRC="${RUNNER_TEMP}/netbsd-src"
+          WORK_OBJ="${RUNNER_TEMP}/netbsd-obj"
+          WORK_DEPS="${RUNNER_TEMP}/deps-build"
+
+          mkdir -p "$SYSROOT" "$TOOLS_DIR" "$DEPS_DIR" "$WRAP_DIR" "$WORK_SRC" "$WORK_OBJ" "$WORK_DEPS"
+
+          # 1. Populate NetBSD 11.1 riscv64 sysroot from official binary sets
+          SETS_URL="https://cdn.NetBSD.org/pub/NetBSD/NetBSD-11.1/riscv-riscv64/binary/sets"
+          for set_tgz in base.tgz comp.tgz; do
+            curl -fL --retry 3 "${SETS_URL}/${set_tgz}" -o "${RUNNER_TEMP}/${set_tgz}"
+            tar --no-same-owner --delay-directory-restore --exclude='./dev/*' -xzf "${RUNNER_TEMP}/${set_tgz}" -C "$SYSROOT"
+            rm -f "${RUNNER_TEMP}/${set_tgz}"
+          done
+          chmod -R u+rwX "$SYSROOT"
+
+          # Convert absolute symlinks inside sysroot into relative symlinks
+          python3 - "$SYSROOT" <<'PY'
+          import os, sys
+          sysroot = os.path.abspath(sys.argv[1])
+          for root, dirs, files in os.walk(sysroot):
+              for name in dirs + files:
+                  path = os.path.join(root, name)
+                  if os.path.islink(path):
+                      target = os.readlink(path)
+                      if target.startswith("/"):
+                          abs_target = os.path.join(sysroot, target.lstrip("/"))
+                          rel_target = os.path.relpath(abs_target, root)
+                          os.unlink(path)
+                          os.symlink(rel_target, path)
+          PY
+
+          # 2. Build NetBSD 11.1 riscv64 cross-compiler tools via build.sh
+          SRC_URL="https://cdn.NetBSD.org/pub/NetBSD/NetBSD-11.1/source/sets"
+          for src_tgz in gnusrc.tgz sharesrc.tgz src.tgz syssrc.tgz; do
+            curl -fL --retry 3 "${SRC_URL}/${src_tgz}" -o "${RUNNER_TEMP}/${src_tgz}"
+            tar -xzf "${RUNNER_TEMP}/${src_tgz}" -C "$WORK_SRC"
+            rm -f "${RUNNER_TEMP}/${src_tgz}"
+          done
+
+          (
+            cd "${WORK_SRC}/usr/src"
+            chmod +x build.sh
+            ./build.sh -U -N 1 -m riscv -a riscv64 -T "$TOOLS_DIR" -O "$WORK_OBJ" -j"$(nproc)" tools
+          )
+          rm -rf "$WORK_SRC" "$WORK_OBJ"
+
+          # 3. Create sysroot-aware compiler wrappers (also strips x86-only flags if passed)
+          REAL_GCC="$(find "${TOOLS_DIR}/bin" -maxdepth 1 -type f -name '*-gcc' | head -n 1)"
+          REAL_GXX="$(find "${TOOLS_DIR}/bin" -maxdepth 1 -type f -name '*-g++' | head -n 1)"
+          REAL_PREFIX="${REAL_GCC%-gcc}"
+
+          cat > "${WRAP_DIR}/riscv64-netbsd-gcc" <<EOF
+          #!/usr/bin/env bash
+          set -eu
+          args=()
+          for a in "\$@"; do
+            case "\$a" in
+              -msse2|-mfpmath=sse|-mfma|-mno-fma4) ;;
+              *) args+=("\$a") ;;
+            esac
+          done
+          exec "${REAL_GCC}" --sysroot="${SYSROOT}" \${args[@]+"\${args[@]}"}
+          EOF
+
+          cat > "${WRAP_DIR}/riscv64-netbsd-g++" <<EOF
+          #!/usr/bin/env bash
+          set -eu
+          args=()
+          for a in "\$@"; do
+            case "\$a" in
+              -msse2|-mfpmath=sse|-mfma|-mno-fma4) ;;
+              *) args+=("\$a") ;;
+            esac
+          done
+          exec "${REAL_GXX}" --sysroot="${SYSROOT}" \${args[@]+"\${args[@]}"}
+          EOF
+
+          cat > "${WRAP_DIR}/riscv64-netbsd-ld" <<EOF
+          #!/usr/bin/env bash
+          exec "${REAL_PREFIX}-ld" --sysroot="${SYSROOT}" "\$@"
+          EOF
+
+          chmod +x "${WRAP_DIR}/riscv64-netbsd-gcc" "${WRAP_DIR}/riscv64-netbsd-g++" "${WRAP_DIR}/riscv64-netbsd-ld"
+          for tool in ar ranlib nm strip objcopy readelf; do
+            ln -sf "${REAL_PREFIX}-${tool}" "${WRAP_DIR}/riscv64-netbsd-${tool}"
+          done
+
+          # 4. Cross-compile GMP 6.3.0 and MPFR 4.2.1 as static libraries for cvc5 --dep-path
+          export CC="${WRAP_DIR}/riscv64-netbsd-gcc"
+          export CXX="${WRAP_DIR}/riscv64-netbsd-g++"
+          export AR="${WRAP_DIR}/riscv64-netbsd-ar"
+          export RANLIB="${WRAP_DIR}/riscv64-netbsd-ranlib"
+          export LD="${WRAP_DIR}/riscv64-netbsd-ld"
+          export STRIP="${WRAP_DIR}/riscv64-netbsd-strip"
+          HOST_BUILD="$(/usr/bin/gcc -dumpmachine)"
+
+          cd "$WORK_DEPS"
+          curl -fL --retry 3 "https://ftpmirror.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz" -o gmp.tar.xz \
+            || curl -fL --retry 3 "https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz" -o gmp.tar.xz
+          tar -xf gmp.tar.xz
+          (
+            cd gmp-6.3.0
+            ./configure \
+              --host=riscv64-unknown-netbsd \
+              --build="$HOST_BUILD" \
+              --prefix="$DEPS_DIR" \
+              --enable-cxx \
+              --disable-shared \
+              --enable-static
+            make -j"$(nproc)"
+            make install
+          )
+
+          curl -fL --retry 3 "https://ftpmirror.gnu.org/gnu/mpfr/mpfr-4.2.1.tar.xz" -o mpfr.tar.xz \
+            || curl -fL --retry 3 "https://ftp.gnu.org/gnu/mpfr/mpfr-4.2.1.tar.xz" -o mpfr.tar.xz
+          tar -xf mpfr.tar.xz
+          (
+            cd mpfr-4.2.1
+            ./configure \
+              --host=riscv64-unknown-netbsd \
+              --build="$HOST_BUILD" \
+              --prefix="$DEPS_DIR" \
+              --with-gmp="$DEPS_DIR" \
+              --disable-shared \
+              --enable-static
+            make -j"$(nproc)"
+            make install
+          )
+          rm -rf "$WORK_DEPS"
+
+      - name: Cross-compile cvc5 1.4.2 for NetBSD/riscv64
+        if: steps.cache-cvc5.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          BASE_DIR="${HOME}/netbsd-riscv64/toolchain"
+          SYSROOT="${BASE_DIR}/sysroot"
+          DEPS_DIR="${BASE_DIR}/deps"
+          WRAP_DIR="${BASE_DIR}/wrap"
+          CVC5_SRC="${RUNNER_TEMP}/cvc5-src"
+          CVC5_OUT="${HOME}/netbsd-riscv64/cvc5-out"
+          TOOLCHAIN_FILE="${RUNNER_TEMP}/netbsd-riscv64.cmake"
+
+          mkdir -p "$CVC5_OUT"
+          git clone --depth 1 --branch cvc5-1.4.2 https://github.com/cvc5/cvc5.git "$CVC5_SRC"
+
+          cat > "$TOOLCHAIN_FILE" <<EOF
+          set(CMAKE_SYSTEM_NAME NetBSD)
+          set(CMAKE_SYSTEM_PROCESSOR riscv64)
+          set(CMAKE_SYSROOT "${SYSROOT}")
+          set(CMAKE_C_COMPILER "${WRAP_DIR}/riscv64-netbsd-gcc")
+          set(CMAKE_CXX_COMPILER "${WRAP_DIR}/riscv64-netbsd-g++")
+          set(CMAKE_AR "${WRAP_DIR}/riscv64-netbsd-ar")
+          set(CMAKE_RANLIB "${WRAP_DIR}/riscv64-netbsd-ranlib")
+          set(CMAKE_STRIP "${WRAP_DIR}/riscv64-netbsd-strip")
+          set(CMAKE_FIND_ROOT_PATH "${SYSROOT}" "${DEPS_DIR}")
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
+          EOF
+
+          export CC="${WRAP_DIR}/riscv64-netbsd-gcc"
+          export CXX="${WRAP_DIR}/riscv64-netbsd-g++"
+          export AR="${WRAP_DIR}/riscv64-netbsd-ar"
+          export RANLIB="${WRAP_DIR}/riscv64-netbsd-ranlib"
+          export CMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE"
+          export CMAKE_PREFIX_PATH="$DEPS_DIR"
+
+          cd "$CVC5_SRC"
+          ./configure.sh production \
+            --static \
+            --auto-download \
+            --no-pyvenv \
+            --ninja \
+            --dep-path="$DEPS_DIR" \
+            --prefix="$CVC5_OUT" \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
+            -DPython_EXECUTABLE=/usr/bin/python3
+
+          cmake --build build --parallel "$(nproc)"
+          cmake --install build
+          "${WRAP_DIR}/riscv64-netbsd-strip" "${CVC5_OUT}/bin/cvc5"
+
+          file "${CVC5_OUT}/bin/cvc5"
+          "${WRAP_DIR}/riscv64-netbsd-readelf" -h -d "${CVC5_OUT}/bin/cvc5" | head -n 45
+
+      - name: Upload cross-compiled cvc5 binary
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: cvc5-netbsd-riscv64-bin
+          path: ~/netbsd-riscv64/cvc5-out/bin/cvc5
+          retention-days: 1
+
+  # Job 3: Verify generated .smt2 files inside NetBSD 11.1 (riscv64) VM using cross-compiled cvc5
+  verify-cvc5-netbsd-riscv64:
+    needs: [ generate-smt2-netbsd-x86_64, cross-compile-cvc5-netbsd-riscv64 ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Download SMT2 VCs
@@ -209,7 +438,13 @@ jobs:
           name: smt2-generated-vcs
           path: ci-out/smt2-artifacts/ada-cvc5
 
-      - name: Verify SMT2 VCs with CVC5 on NetBSD/riscv64
+      - name: Download cross-compiled cvc5 binary
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: cvc5-netbsd-riscv64-bin
+          path: ci-in/bin
+
+      - name: Verify SMT2 VCs with cross-compiled CVC5 on NetBSD/riscv64
         uses: vmactions/netbsd-vm@v1.5.3
         with:
           release: "11.1"
@@ -217,115 +452,18 @@ jobs:
           usesh: true
           sync: rsync
           copyback: true
-          mem: 10240
-          cache-after-prepare: true
-          cache-after-prepare-key-suffix: netbsd-riscv64-cvc5-v5
-          prepare: |
-            set -eu
-            export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
-            NETBSD_REL="$(uname -r | cut -d_ -f1 | cut -d. -f1-2)"
-            NETBSD_MAJOR="$(echo "$NETBSD_REL" | cut -d. -f1)"
-            ARCH_P="$(uname -p)"
-            BASE_PKG_URL="https://cdn.NetBSD.org/pub/pkgsrc/packages/NetBSD/${ARCH_P}"
-
-            df -h
-            c++ --version || true
-
-            CANDIDATE_REPOS="
-            ${BASE_PKG_URL}/${NETBSD_REL}/All
-            ${BASE_PKG_URL}/${NETBSD_REL}_2026Q3/All
-            ${BASE_PKG_URL}/${NETBSD_MAJOR}.0_2026Q3/All
-            ${BASE_PKG_URL}/${NETBSD_MAJOR}.0_2026Q2/All
-            "
-
-            if ! command -v pkgin >/dev/null 2>&1; then
-              for cand in $CANDIDATE_REPOS; do
-                if PKG_PATH="$cand" /usr/sbin/pkg_add pkgin; then
-                  break
-                fi
-              done
-            fi
-
-            PKG_REPO=""
-            if command -v pkgin >/dev/null 2>&1; then
-              mkdir -p /usr/pkg/etc/pkgin
-              rm -f /var/db/pkgin/pkg_install-err.log
-              for cand in $CANDIDATE_REPOS; do
-                echo "$cand" > /usr/pkg/etc/pkgin/repositories.conf
-                if pkgin -y update; then
-                  PKG_REPO="$cand"
-                  echo "Selected binary repository: $PKG_REPO"
-                  break
-                fi
-              done
-            fi
-
-            install_bin_pkg() {
-              pkg="$1"
-              if [ -n "$PKG_REPO" ] && command -v pkgin >/dev/null 2>&1; then
-                pkgin -y install "$pkg" || true
-                pkgin -y clean || true
-                rm -rf /var/db/pkgin/cache/*
-              fi
-              if [ -n "$PKG_REPO" ] && ! pkg_info -qe "$pkg" 2>/dev/null; then
-                PKG_PATH="$PKG_REPO" /usr/sbin/pkg_add "$pkg" || true
-              fi
-            }
-
-            for pkg in \
-              digest mktools cwrappers gmake pkgconf cmake ninja-build \
-              git-base gmp mpfr libpoly bison flex gsed m4 perl \
-              python314 python313 python312 \
-              py314-pyparsing py313-pyparsing py312-pyparsing \
-              symfpu cadical cvc5
-            do
-              install_bin_pkg "$pkg"
-            done
-
-            # Build math/cvc5 from pkgsrc if binary package is unavailable
-            if ! pkg_info -qe cvc5 2>/dev/null; then
-              unset PKG_PATH
-              ftp -o /tmp/pkgsrc.tar.gz https://cdn.NetBSD.org/pub/pkgsrc/pkgsrc-2026Q3/pkgsrc.tar.gz
-              tar -xzf /tmp/pkgsrc.tar.gz -C /usr
-              rm -f /tmp/pkgsrc.tar.gz
-
-              # Lift x86-only platform restriction on portable C++ template package math/symfpu
-              for mf in /usr/pkgsrc/math/symfpu/Makefile /usr/pkgsrc/math/cvc5/Makefile; do
-                if [ -f "$mf" ]; then
-                  cp "$mf" "${mf}.orig"
-                  grep -Ev '^(ONLY|NOT)_FOR_PLATFORM' "${mf}.orig" > "$mf"
-                fi
-              done
-
-              # Strip Intel-only compiler flags (-msse2 -mfpmath=sse -mfma -mno-fma4)
-              # from symfpu after pkgsrc extraction/patching so riscv64 g++ can build it.
-              if ! pkg_info -qe symfpu 2>/dev/null; then
-                (
-                  cd /usr/pkgsrc/math/symfpu
-                  make BATCH=yes patch
-                  find work -type f \( -name 'Makefile*' -o -name 'flags*' -o -name '*.mk' \) | while IFS= read -r f; do
-                    sed -e 's/-msse2//g' -e 's/-mfpmath=sse//g' -e 's/-mfma//g' -e 's/-mno-fma4//g' "$f" > "${f}.tmp"
-                    mv "${f}.tmp" "$f"
-                  done
-                  grep -rn 'msse2' work || true
-                  make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends
-                )
-              fi
-
-              cd /usr/pkgsrc/math/cvc5
-              make BATCH=yes MAKE_JOBS="$(sysctl -n hw.ncpu)" install clean clean-depends
-              rm -rf /usr/pkgsrc
-            fi
-
-            df -h
-
+          mem: 4096
           run: |
             set -eu
             export PATH="/usr/pkg/bin:/usr/pkg/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+            CVC5_BIN="${GITHUB_WORKSPACE}/ci-in/bin/cvc5"
+            chmod +x "$CVC5_BIN"
+
             uname -a
-            which cvc5
-            cvc5 --version
+            file "$CVC5_BIN" || true
+            ldd "$CVC5_BIN" || true
+            "$CVC5_BIN" --version
 
             SMT2_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/ada-cvc5"
             LOG_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/netbsd-riscv64-logs"
@@ -339,7 +477,7 @@ jobs:
               base="$(basename "$smt")"
               echo "Verifying $base on NetBSD/riscv64..."
               set +e
-              cvc5 --lang=smt2 "$smt" > "${LOG_DIR}/${base}.out" 2>&1
+              "$CVC5_BIN" --lang=smt2 "$smt" > "${LOG_DIR}/${base}.out" 2>&1
               rc=$?
               set -e
               if [ "$rc" -ne 0 ]; then
