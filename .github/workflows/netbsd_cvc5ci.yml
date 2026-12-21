@@ -1,9 +1,13 @@
 name: CVC5 Verification Pipeline (NetBSD x86_64 + Cross-Compiled riscv64)
 
 on:
+  workflow_dispatch:
   push:
     branches: [ "main", "feature/**" ]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   # Job 1: Generate .smt2 VCs on NetBSD 11.0 (x86_64) where Ada/SPARK binaries are available
@@ -425,7 +429,7 @@ jobs:
           path: ~/netbsd-riscv64/cvc5-out/bin/cvc5
           retention-days: 1
 
-  # Job 3: Verify generated .smt2 files inside NetBSD 11.1 (riscv64) VM using cross-compiled cvc5
+  # Job 3: Verify generated and release .smt2 files inside NetBSD 11.1 (riscv64) VM
   verify-cvc5-netbsd-riscv64:
     needs: [ generate-smt2-netbsd-x86_64, cross-compile-cvc5-netbsd-riscv64 ]
     runs-on: ubuntu-latest
@@ -437,6 +441,24 @@ jobs:
         with:
           name: smt2-generated-vcs
           path: ci-out/smt2-artifacts/ada-cvc5
+
+      - name: Download SMT2 files from latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ci-out/smt2-artifacts/release-cvc5 ci-out/smt2-artifacts/release-raw
+          if gh release view --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release download --repo "${{ github.repository }}" \
+              --dir ci-out/smt2-artifacts/release-raw \
+              --pattern "*.smt2" --pattern "*.zip" --pattern "*.tar.gz" --pattern "*.tgz" || true
+            find ci-out/smt2-artifacts/release-raw -name "*.zip" \
+              -exec unzip -q -o {} -d ci-out/smt2-artifacts/release-raw \; || true
+            find ci-out/smt2-artifacts/release-raw \( -name "*.tar.gz" -o -name "*.tgz" \) \
+              -exec tar -xzf {} -C ci-out/smt2-artifacts/release-raw \; || true
+            find ci-out/smt2-artifacts/release-raw -name "*.smt2" \
+              -exec cp {} ci-out/smt2-artifacts/release-cvc5/ \;
+          fi
+          rm -rf ci-out/smt2-artifacts/release-raw
 
       - name: Download cross-compiled cvc5 binary
         uses: actions/download-artifact@v8.0.2
@@ -472,28 +494,33 @@ jobs:
               exit 1
             fi
 
-            SMT2_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/ada-cvc5"
-            LOG_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/netbsd-riscv64-logs"
-            mkdir -p "$LOG_DIR"
-
             VERIFY_STATUS=0
             FILE_COUNT=0
-            for smt in "$SMT2_DIR"/*.smt2; do
-              [ -e "$smt" ] || continue
-              FILE_COUNT=$((FILE_COUNT + 1))
-              base="$(basename "$smt")"
-              echo "Verifying $base on NetBSD/riscv64..."
-              set +e
-              "$CVC5_BIN" --lang=smt2 "$smt" > "${LOG_DIR}/${base}.out" 2>&1
-              rc=$?
-              set -e
-              if [ "$rc" -ne 0 ]; then
-                VERIFY_STATUS=$rc
-              fi
+            for suite in ada-cvc5 release-cvc5; do
+              SMT2_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/${suite}"
+              LOG_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/netbsd-riscv64-logs/${suite}"
+              mkdir -p "$LOG_DIR"
+
+              SUITE_COUNT=0
+              for smt in "$SMT2_DIR"/*.smt2; do
+                [ -e "$smt" ] || continue
+                SUITE_COUNT=$((SUITE_COUNT + 1))
+                FILE_COUNT=$((FILE_COUNT + 1))
+                base="$(basename "$smt")"
+                echo "Verifying [${suite}] ${base} on NetBSD/riscv64..."
+                set +e
+                "$CVC5_BIN" --lang=smt2 "$smt" > "${LOG_DIR}/${base}.out" 2>&1
+                rc=$?
+                set -e
+                if [ "$rc" -ne 0 ]; then
+                  VERIFY_STATUS=$rc
+                fi
+              done
+              echo "Suite ${suite}: ${SUITE_COUNT} file(s)"
             done
 
             if [ "$FILE_COUNT" -eq 0 ]; then
-              echo "No .smt2 files found in $SMT2_DIR" >&2
+              echo "No .smt2 files found in any suite" >&2
               VERIFY_STATUS=1
             fi
 
