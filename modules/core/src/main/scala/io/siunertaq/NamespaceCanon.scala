@@ -43,7 +43,7 @@ object NamespaceCanon:
   def fromJvm(className: String, methodName: String): String =
     val stripped = className.stripPrefix(JvmRootPrefix).stripSuffix("$")
     val segments = stripped.split('.').filter(_.nonEmpty).map(_.toLowerCase)
-    (segments :+ camelToSnake(methodName)).mkString(".")
+    joinSegments(segments.toList :+ camelToSnake(methodName))
 
   /** Perl package name ("::"-separated, e.g. "Siunertaq::Expr::Program") and
    *  sub name (snake_case, e.g. "to_json") -> the same canonical key as the
@@ -52,7 +52,7 @@ object NamespaceCanon:
   def fromPerl(perlPackage: String, subName: String): String =
     val stripped = perlPackage.stripPrefix(PerlRootPrefix)
     val segments = stripped.split("::").filter(_.nonEmpty).map(_.toLowerCase)
-    (segments :+ subName.toLowerCase).mkString(".")
+    joinSegments(segments.toList :+ subName.toLowerCase)
 
   /** Best-effort suggested Perl package name for a JVM class name.
    *  Used when generating new .pm files; not guaranteed reversible. */
@@ -72,6 +72,13 @@ object NamespaceCanon:
   // whole string. No-op on strings that are already snake_case.
   private def camelToSnake(s: String): String =
     s.replaceAll("([a-z0-9])([A-Z])", "$1_$2").toLowerCase
+
+  private def joinSegments(segments: List[String]): String =
+    def toCore(parts: List[String]): NamespaceCanonCore.Segments = parts match
+      case Nil => NamespaceCanonCore.Empty
+      case head :: tail => NamespaceCanonCore.Cons(head, toCore(tail))
+
+    NamespaceCanonCore.joinDot(toCore(segments))
 
   private def capitalize(s: String): String =
     if s.isEmpty then s else s.head.toUpper.toString + s.tail
