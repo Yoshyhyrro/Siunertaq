@@ -9,7 +9,7 @@
 //   Apache Pekko Streams $pekko_version$ (Apache 2.0)
 //   Z3 Java Bindings $z3_version$ · Cats Effect $cats_effect_version$
 //
-// [Breaking changes in Scala 3.8]
+// [Breaking changes in Scala 3.10+]
 //   - JDK 17+ is required (sun.misc.Unsafe deprecation, JEP 471)
 //   - The standard library is now compiled for Scala 3
 //   - LTS is 3.3.x. 3.9 is planned as the next LTS (Q2 2026)
@@ -29,12 +29,12 @@
 //   Install libz3java.so via `apt install z3` or set via `Z3_LIB_PATH`.
 // =============================================================================
 
-ThisBuild / scalaVersion     := "3.8.3"
+ThisBuild / scalaVersion     := "3.10.1"
 ThisBuild / version          := "0.1.0-SNAPSHOT"
 ThisBuild / organization     := "io.siunertaq"
 ThisBuild / organizationName := "Siunertaq"
 
-// Scala 3.8 + JDK 17: sun.misc.Unsafe is restricted
+// Scala 3.10 + JDK 17: sun.misc.Unsafe is restricted
 // JVM flags may be required for the new lazy val implementation
 ThisBuild / javaOptions ++= Seq(
   "--add-opens", "java.base/java.lang=ALL-UNNAMED",
@@ -57,7 +57,7 @@ val SpringBatchVersion = "5.1.2"
 val H2Version          = "2.2.224"
 
 // =============================================================================
-// Common compiler options (Scala 3.8)
+// Common compiler options (Scala 3.10+)
 // =============================================================================
 
 val commonScalacOptions = Seq(
@@ -67,12 +67,12 @@ val commonScalacOptions = Seq(
   "-unchecked",
   "-language:implicitConversions",
   "-language:higherKinds",
-  // Scala 3.8: strict pattern-match checking
+  // Scala 3.10: strict pattern-match checking
   "-Ycheck-all-patmat",
   // Warn about discarding IO effect values
   "-Wvalue-discard",
   "-Wunused:all",
-  // Scala 3.8: SIP-67 strict-equality pattern-match support
+  // Scala 3.10 : SIP-67 strict-equality pattern-match support
   "-language:strictEquality"
 )
 
