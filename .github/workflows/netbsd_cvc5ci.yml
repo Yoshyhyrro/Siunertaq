@@ -212,7 +212,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/netbsd-riscv64/cvc5-out
-          key: netbsd-11.1-riscv64-cvc5-1.4.2-v1
+          key: netbsd-11.1-riscv64-cvc5-1.4.2-v2
 
       - name: Install host build dependencies
         if: steps.cache-cvc5.outputs.cache-hit != 'true'
@@ -238,7 +238,6 @@ jobs:
 
           mkdir -p "$SYSROOT" "$TOOLS_DIR" "$DEPS_DIR" "$WRAP_DIR" "$WORK_SRC" "$WORK_OBJ" "$WORK_DEPS"
 
-          # 1. Populate NetBSD 11.1 riscv64 sysroot from official binary sets
           SETS_URL="https://cdn.NetBSD.org/pub/NetBSD/NetBSD-11.1/riscv-riscv64/binary/sets"
           for set_tgz in base.tgz comp.tgz; do
             curl -fL --retry 3 "${SETS_URL}/${set_tgz}" -o "${RUNNER_TEMP}/${set_tgz}"
@@ -247,7 +246,6 @@ jobs:
           done
           chmod -R u+rwX "$SYSROOT"
 
-          # Convert absolute symlinks inside sysroot into relative symlinks
           python3 - "$SYSROOT" <<'PY'
           import os, sys
           sysroot = os.path.abspath(sys.argv[1])
@@ -263,7 +261,6 @@ jobs:
                           os.symlink(rel_target, path)
           PY
 
-          # 2. Build NetBSD 11.1 riscv64 cross-compiler tools via build.sh
           SRC_URL="https://cdn.NetBSD.org/pub/NetBSD/NetBSD-11.1/source/sets"
           for src_tgz in gnusrc.tgz sharesrc.tgz src.tgz syssrc.tgz; do
             curl -fL --retry 3 "${SRC_URL}/${src_tgz}" -o "${RUNNER_TEMP}/${src_tgz}"
@@ -278,7 +275,6 @@ jobs:
           )
           rm -rf "$WORK_SRC" "$WORK_OBJ"
 
-          # 3. Create sysroot-aware compiler wrappers (also strips x86-only flags if passed)
           REAL_GCC="$(find "${TOOLS_DIR}/bin" -maxdepth 1 -type f -name '*-gcc' | head -n 1)"
           REAL_GXX="$(find "${TOOLS_DIR}/bin" -maxdepth 1 -type f -name '*-g++' | head -n 1)"
           REAL_PREFIX="${REAL_GCC%-gcc}"
@@ -319,7 +315,6 @@ jobs:
             ln -sf "${REAL_PREFIX}-${tool}" "${WRAP_DIR}/riscv64-netbsd-${tool}"
           done
 
-          # 4. Cross-compile GMP 6.3.0 and MPFR 4.2.1 as static libraries for cvc5 --dep-path
           export CC="${WRAP_DIR}/riscv64-netbsd-gcc"
           export CXX="${WRAP_DIR}/riscv64-netbsd-g++"
           export AR="${WRAP_DIR}/riscv64-netbsd-ar"
@@ -403,8 +398,11 @@ jobs:
           export PKG_CONFIG_LIBDIR="${DEPS_DIR}/lib/pkgconfig"
 
           cd "$CVC5_SRC"
+          # Link cvc5 and solver deps statically, but keep system libs (libc/libstdc++/libpthread)
+          # dynamically linked so NetBSD runtime initialization works properly.
           ./configure.sh unrestricted \
             --static \
+            --no-static-binary \
             --auto-download \
             --no-pyvenv \
             --ninja \
@@ -418,7 +416,7 @@ jobs:
           "${WRAP_DIR}/riscv64-netbsd-strip" "${CVC5_OUT}/bin/cvc5"
 
           file "${CVC5_OUT}/bin/cvc5"
-          "${WRAP_DIR}/riscv64-netbsd-readelf" -h -d "${CVC5_OUT}/bin/cvc5" | head -n 45
+          "${WRAP_DIR}/riscv64-netbsd-readelf" -h -l -d "${CVC5_OUT}/bin/cvc5" | head -n 60
 
       - name: Upload cross-compiled cvc5 binary
         uses: actions/upload-artifact@v7.0.1
@@ -465,7 +463,14 @@ jobs:
             uname -a
             file "$CVC5_BIN" || true
             ldd "$CVC5_BIN" || true
-            "$CVC5_BIN" --version
+            readelf -l -d "$CVC5_BIN" | head -n 50 || true
+
+            if ! "$CVC5_BIN" --version; then
+              if command -v gdb >/dev/null 2>&1; then
+                gdb -batch -ex "run --version" -ex "bt" "$CVC5_BIN" || true
+              fi
+              exit 1
+            fi
 
             SMT2_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/ada-cvc5"
             LOG_DIR="${GITHUB_WORKSPACE}/ci-out/smt2-artifacts/netbsd-riscv64-logs"
